@@ -148,7 +148,10 @@ bool Adafruit_BME280::init()
     }
 
     // check if sensor, i.e. the chip ID is correct
-    if (read8(BME280_REGISTER_CHIPID) != 0x60)
+    // [Klimerko] BMP280 (0x58) is accepted as well as BME280 (0x60). It has the same temperature
+    // and pressure registers as BME280, it just can't measure humidity (don't call readHumidity() for it).
+    _chipID = read8(BME280_REGISTER_CHIPID);
+    if (_chipID != 0x60 && _chipID != 0x58)
         return false;
 
     // reset the device using soft-reset
