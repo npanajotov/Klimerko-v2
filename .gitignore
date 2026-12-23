@@ -7,3 +7,5 @@ Klimerko_Firmware/src/PubSubClient/.DS_Store
 Klimerko_Firmware/src/movingAvg/.DS_Store
 Klimerko_Firmware/src/.DS_Store
 .DS_Store
+Klimerko_Firmware/klimerko_config.h
+.idea

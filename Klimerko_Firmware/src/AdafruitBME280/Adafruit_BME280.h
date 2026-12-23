@@ -212,6 +212,7 @@ class Adafruit_BME280 {
 			 );
                    
         void takeForcedMeasurement();
+        uint8_t chipID(void) { return _chipID; } // [Klimerko] 0x60 = BME280, 0x58 = BMP280 (valid after a successful begin())
         float readTemperature(void);
         float readPressure(void);
         float readHumidity(void);
@@ -235,6 +236,7 @@ class Adafruit_BME280 {
         int16_t   readS16_LE(byte reg); // little endian
 
         uint8_t   _i2caddr;
+        uint8_t   _chipID = 0; // [Klimerko]
         int32_t   _sensorID;
         int32_t   t_fine;
 

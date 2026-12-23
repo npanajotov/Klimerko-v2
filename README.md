@@ -32,6 +32,7 @@ This guide is in chronological order, so try not to skip through parts if you're
   * [Installing ESP8266 Support](#installing-esp8266-support)
   * [Uploading Firmware](#uploading-firmware)
   * [Configuring Klimerko Credentials and Temperature Offset](#configuring-klimerko-credentials-and-temperature-offset)
+  * [Sending Data to sensor.community, openSenseMap and AQICN](#sending-data-to-sensorcommunity-opensensemap-and-aqicn)
 * [Cloud Platform (2/2)](#cloud-platform-22)
   * [Configure Device](#configure-device)
   * [Share Data](#share-data)
@@ -259,6 +260,56 @@ You need tell your Klimerko which credentials to use to connect to the platform 
 If it blinks rapidly a few times and then turns off, the connection to WiFi and AllThingsTalk has been made succesfully.  
 If it's turned on constantly, it means the WiFi Configuration Mode is currently active and you can connect to your Klimerko using your smartphone.  
 If you wish to turn off WiFi Configuration Mode without configuring your Klimerko, press the ***"FLASH"*** button on your NodeMCU quickly, once. The constant blue LED should turn off.
+
+
+## Sending Data to sensor.community, openSenseMap and AQICN
+> Introduced in Firmware Version 2.2.0. This is optional and works alongside AllThingsTalk. Each service is independent, so Klimerko keeps sending to the others if one of them isn't set up or isn't reachable.
+
+These services (and, optionally, your WiFi credentials) are configured by hand in a file **before** you upload the firmware:
+
+- In the `Klimerko_Firmware` folder, make a copy of `klimerko_config.example.h` and name the copy `klimerko_config.h`.
+  > `klimerko_config.h` is ignored by git, so your WiFi password and tokens stay on your computer. Keep in mind that a firmware `.bin` file built with your `klimerko_config.h` contains them too, so don't share it.
+- Open `klimerko_config.h` (it shows up as a tab in Arduino IDE once you reopen the sketch) and fill in what you want to use. Anything left empty isn't used.
+- [Upload the firmware](#uploading-firmware) to your Klimerko.
+
+### WiFi
+Fill in `WIFI_SSID` and `WIFI_PASSWORD` to have Klimerko connect to that network without going through WiFi Configuration Mode.
+When `WIFI_SSID` is filled in, it's applied on every boot and overrides the network chosen in WiFi Configuration Mode (and it's applied again after a Factory Reset). Leave it empty to keep using WiFi Configuration Mode.
+
+### sensor.community
+- Set `SENSOR_COMMUNITY_ENABLED` to `true` and upload the firmware.
+- Open Serial Monitor and note the line `sensor.community Sensor ID: esp8266-XXXXXXX`.
+- Create an account at [devices.sensor.community](https://devices.sensor.community) and register a new sensor using the number from that ID (the part after `esp8266-`), with **PMS7003** as the first sensor (pin 1) and **BME280** as the second (pin 11), then set its location.
+  > If your module turns out to be a BMP280 (Klimerko says so in Serial Monitor when it starts), choose **BMP280** (pin 3) instead of BME280. Klimerko then sends temperature and pressure, without humidity.
+  > If you've already registered your sensor under a different ID, put that ID (for example `esp8266-1234567`) into `SENSOR_COMMUNITY_SENSOR_UID` instead - Klimerko will then identify itself with it.
+
+Klimerko sends its current averaged values to sensor.community every 5 minutes: PM1, PM2.5 and PM10 for the PMS7003, and temperature, humidity and pressure for the BME280.
+
+### openSenseMap
+- Create an account at [opensensemap.org](https://opensensemap.org) and register a new senseBox (manual configuration) with 6 sensors:
+
+  | Phenomenon  | Unit  | Sensor type |
+  |-------------|-------|-------------|
+  | PM1         | µg/m³ | PMS7003     |
+  | PM2.5       | µg/m³ | PMS7003     |
+  | PM10        | µg/m³ | PMS7003     |
+  | Temperature | °C    | BME280      |
+  | Humidity    | %     | BME280      |
+  | Pressure    | hPa   | BME280      |
+- Copy the **device (senseBox) ID**, its **API key (access token)** and the **ID of each sensor** into the `OPENSENSEMAP_...` values in `klimerko_config.h`. A sensor whose ID is left empty is skipped.
+
+Klimerko sends its averaged values to openSenseMap at the same interval as to AllThingsTalk (15 minutes by default).
+
+### AQICN
+- Get a token at [aqicn.org/data-platform/token](https://aqicn.org/data-platform/token) and paste it into `AQICN_TOKEN` in `klimerko_config.h`.
+- Fill in `AQICN_STATION_NAME`, `AQICN_LATITUDE` and `AQICN_LONGITUDE` (decimal degrees, e.g. `44.816667` and `20.460000`) so AQICN knows where your Klimerko is.
+- Upload the firmware. Once Klimerko has sent data for the first time, confirm your station at [aqicn.org/data-feed/verification](https://aqicn.org/data-feed/verification).
+
+Klimerko sends its current averaged values (PM1, PM2.5, PM10, temperature, humidity and pressure) to AQICN every 5 minutes. Your station is identified by Klimerko's unique ID (`KLIMERKO-XXXXXXX`).
+
+> Values sent to these services are the same ones sent to AllThingsTalk, so the Temperature Offset applies to them as well.  
+You can follow what's being sent in [Serial Monitor](#use-serial-monitor) - look for lines starting with `[SC]` (sensor.community), `[OSEM]` (openSenseMap) and `[AQICN]`.  
+If you don't use AllThingsTalk at all, leave its credentials unset - the LED then only indicates the WiFi connection.
 
 
 # Cloud Platform (2/2)

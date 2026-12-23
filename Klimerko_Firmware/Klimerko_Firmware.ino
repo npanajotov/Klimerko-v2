@@ -12,6 +12,8 @@
  *  Do not change anything in here unless you know what you're doing. Just upload this sketch to your device.
  *  You'll configure your WiFi and Cloud credentials once the sketch is uploaded to the device by 
  *  pressing the FLASH button on the NodeMCU for 2 seconds and connecting to Klimerko using any WiFi-enabled device.
+ *  Optionally, WiFi credentials and sensor.community / openSenseMap / AQICN settings can be filled in by hand in "klimerko_config.h"
+ *  (make it by copying "klimerko_config.example.h") before uploading the sketch.
  *  ------------------------------------------------------------------------------------------------------------
  *  Textual Air Quality Scale is based on PM10 criteria defined by RS Government (http://www.amskv.sepa.gov.rs/kriterijumi.php)
  *  Excellent (0-20), Good (21-40), Acceptable (41-50), Polluted (51-100), Very Polluted (Over 100)
@@ -24,17 +26,27 @@
 #include "src/WiFiManager/WiFiManager.h"
 #include "src/PubSubClient/PubSubClient.h"
 #include "src/ArduinoJson-v6.18.5.h"
+#include <ESP8266WiFi.h>
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <SoftwareSerial.h>
 #include <Wire.h>
 #include <EEPROM.h>
+
+// Manual configuration (WiFi, sensor.community, openSenseMap, AQICN). Uses "klimerko_config.h" if you created it, otherwise the empty defaults.
+#if __has_include("klimerko_config.h")
+  #include "klimerko_config.h"
+#else
+  #include "klimerko_config.example.h"
+#endif
 
 #define BUTTON_PIN     0
 #define pmsTX          D5
 #define pmsRX          D6
 
 // ------------------------- Device -----------------------------------------------------
-String         firmwareVersion         = "2.1.1";
-const char*    firmwareVersionPortal   = "<p>Firmware Version: 2.1.1</p>";
+String         firmwareVersion         = "2.2.0";
+const char*    firmwareVersionPortal   = "<p>Firmware Version: 2.2.0</p>";
 char           klimerkoID[32];
 
 // -------------------------- WiFi ------------------------------------------------------
@@ -70,6 +82,27 @@ char*          INTERVAL_ASSET          = "interval";
 char*          FIRMWARE_ASSET          = "firmware";
 char*          WIFI_SIGNAL_ASSET       = "wifi-signal";
 
+// ---------------------- sensor.community ------------------------------------------------
+const char*    SENSOR_COMMUNITY_URL     = "http://api.sensor.community/v1/push-sensor-data/";
+const uint8_t  SENSOR_COMMUNITY_PIN_PMS = 1;     // Virtual pin sensor.community uses for PMS sensors
+const uint8_t  SENSOR_COMMUNITY_PIN_BME = 11;    // Virtual pin sensor.community uses for BME280
+const uint8_t  SENSOR_COMMUNITY_PIN_BMP = 3;     // Virtual pin sensor.community uses for BMP280
+const uint8_t  sensorCommunityInterval  = 5;     // [MINUTES] How often current averages are sent to sensor.community
+char           sensorCommunityID[32];            // Sensor UID registered on devices.sensor.community ("esp8266-<chip id>" unless set in klimerko_config.h)
+unsigned long  sensorCommunityPublishTime;
+
+// ------------------------ openSenseMap --------------------------------------------------
+const char*    OPENSENSEMAP_URL         = "https://api.opensensemap.org/boxes/";
+unsigned long  openSenseMapPublishTime;
+
+// --------------------------- AQICN ------------------------------------------------------
+const char*    AQICN_URL                = "https://aqicn.org/sensor/upload";
+const uint8_t  aqicnInterval            = 5;     // [MINUTES] How often current averages are sent to AQICN
+unsigned long  aqicnPublishTime;
+
+// -------------------------- HTTP --------------------------------------------------------
+const uint16_t httpTimeout              = 10000; // (milliseconds) How long to wait for sensor.community/openSenseMap/AQICN to respond
+
 // -------------------------- BUTTON ------------------------------------------------------
 const int      buttonLongPressTime     = 15000; // (milliseconds) Everything above this is considered a long press
 const int      buttonMediumPressTime   = 1000;  // (milliseconds) Everything above this and below long press time is considered a medium press
@@ -92,6 +125,7 @@ uint8_t        dataPublishInterval     = 15;    // [MINUTES] Default sensor data
 const uint8_t  sensorAverageSamples    = 10;    // Number of samples used to average values from sensors
 const int      sensorRetriesUntilConsideredOffline = 3;
 bool           dataPublishFailed       = false; // Keeps track if a payload has failed to send so we can retry
+bool           sensorDataRead          = false; // Becomes true once sensors have been read for the first time
 unsigned long  sensorReadTime, dataPublishTime;
 
 // -------------------------- PMS7003 -----------------------------------------------------
@@ -105,6 +139,7 @@ int            avgPM1, avgPM25, avgPM10;
 
 // -------------------------- BME280 -----------------------------------------------------
 bool           bmeSensorOnline                = true;
+bool           bmeHasHumidity                 = true; // False when the connected sensor is a BMP280 (temperature and pressure only)
 int            bmeSensorRetry                 = 0;
 float          bmeTemperatureOffset           = -4;   // Default temperature offset
 char           bmeTemperatureOffsetChar[8];           // Used for WiFi Configuration Portal and memory
@@ -150,8 +185,8 @@ void sensorLoop() { // Reads and publishes sensor data and wakes up pms sensor i
     readSensorData();
   }
 
-  // Send average sensor data
-  if (millis() - dataPublishTime >= dataPublishInterval * 60000) {
+  // Send average sensor data to AllThingsTalk
+  if (attConfigured() && millis() - dataPublishTime >= dataPublishInterval * 60000) {
     if (!wifiConnectionLost) {
       if (!mqttConnectionLost) {
         dataPublishFailed = false;
@@ -170,12 +205,31 @@ void sensorLoop() { // Reads and publishes sensor data and wakes up pms sensor i
       }
     }
   }
+
+  // Send current average sensor data to sensor.community
+  if (SENSOR_COMMUNITY_ENABLED && sensorDataRead && !wifiConnectionLost && millis() - sensorCommunityPublishTime >= currentAverageIntervalMillis(sensorCommunityInterval)) {
+    sensorCommunityPublishTime = millis();
+    publishSensorCommunity();
+  }
+
+  // Send average sensor data to openSenseMap
+  if (openSenseMapEnabled() && sensorDataRead && !wifiConnectionLost && millis() - openSenseMapPublishTime >= dataPublishInterval * 60000) {
+    openSenseMapPublishTime = millis();
+    publishOpenSenseMap();
+  }
+
+  // Send current average sensor data to AQICN
+  if (aqicnEnabled() && sensorDataRead && !wifiConnectionLost && millis() - aqicnPublishTime >= currentAverageIntervalMillis(aqicnInterval)) {
+    aqicnPublishTime = millis();
+    publishAqicn();
+  }
 }
 
 void readSensorData() {
   Serial.println("------------------------------DATA------------------------------");
   readPMS();
   readBME();
+  sensorDataRead = true;
   Serial.println("----------------------------------------------------------------");
   if (!pmsNoSleep && pmsSensorOnline) {
     Serial.print("[PMS] Air Quality Sensor will sleep until ");
@@ -203,8 +257,10 @@ void publishSensorData() {
   if (bmeSensorOnline) {
     JsonObject temperatureJson = doc.createNestedObject(TEMPERATURE_ASSET);
     temperatureJson["value"] = avgTemperature;
-    JsonObject humidityJson = doc.createNestedObject(HUMIDITY_ASSET);
-    humidityJson["value"] = avgHumidity;
+    if (bmeHasHumidity) {
+      JsonObject humidityJson = doc.createNestedObject(HUMIDITY_ASSET);
+      humidityJson["value"] = avgHumidity;
+    }
     JsonObject pressureJson = doc.createNestedObject(PRESSURE_ASSET);
     pressureJson["value"] = avgPressure;
   } else {
@@ -221,6 +277,239 @@ void publishSensorData() {
   mqtt.publish(topic, JSONmessageBuffer, false);
   Serial.print("[DATA] Published sensor data to AllThingsTalk: ");
   Serial.println(JSONmessageBuffer);
+}
+
+bool attConfigured() { // AllThingsTalk is only used if its credentials have been set
+  return deviceId[0] != '\0' && deviceToken[0] != '\0';
+}
+
+bool openSenseMapEnabled() {
+  return OPENSENSEMAP_BOX_ID[0] != '\0';
+}
+
+bool aqicnEnabled() {
+  return AQICN_TOKEN[0] != '\0';
+}
+
+unsigned long currentAverageIntervalMillis(uint8_t minutes) { // Interval for services that get current averages more often than AllThingsTalk. No point in sending more often than sensors are read.
+  unsigned long interval = minutes * 60000UL;
+  return interval > readIntervalMillis() ? interval : readIntervalMillis();
+}
+
+bool httpRequestSucceeded(const char* tag, const char* service, HTTPClient &http, int code) { // Prints the outcome of a HTTP request
+  Serial.print(tag);
+  if (code >= 200 && code < 300) {
+    Serial.print(" Published sensor data to ");
+    Serial.println(service);
+    return true;
+  }
+  Serial.print(" Failed to publish sensor data to ");
+  Serial.print(service);
+  if (code > 0) {
+    Serial.print(". HTTP Code: ");
+    Serial.print(code);
+    Serial.print(", Response: ");
+    Serial.println(http.getString());
+  } else {
+    Serial.print(". Reason: ");
+    Serial.print(http.errorToString(code));
+    Serial.print(" (Free memory: ");
+    Serial.print(ESP.getFreeHeap());
+    Serial.println(" bytes)");
+  }
+  return false;
+}
+
+void sensorCommunityAddValue(JsonArray &values, const char* type, const String &value) {
+  JsonObject item = values.createNestedObject();
+  item["value_type"] = type;
+  item["value"] = value;
+}
+
+bool sensorCommunityPost(uint8_t pin, JsonDocument &doc) { // sensor.community expects a separate request for each sensor (pin)
+  char payload[384];
+  size_t payloadLength = serializeJson(doc, payload);
+  WiFiClient client;
+  HTTPClient http;
+  http.setTimeout(httpTimeout);
+  if (!http.begin(client, SENSOR_COMMUNITY_URL)) {
+    Serial.println("[SC] Failed to publish sensor data to sensor.community. Reason: couldn't start the request");
+    return false;
+  }
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-Sensor", sensorCommunityID);
+  http.addHeader("X-Pin", String(pin));
+  int code = http.POST((const uint8_t*)payload, payloadLength);
+  Serial.print("[SC] Pin ");
+  Serial.print(pin);
+  Serial.print(": ");
+  Serial.println(payload);
+  bool result = httpRequestSucceeded("[SC]", "sensor.community", http, code);
+  http.end();
+  return result;
+}
+
+void publishSensorCommunity() {
+  if (pmsSensorOnline) {
+    DynamicJsonDocument doc(512);
+    doc["software_version"] = String("Klimerko-") + firmwareVersion;
+    JsonArray values = doc.createNestedArray("sensordatavalues");
+    sensorCommunityAddValue(values, "P0", String(avgPM1));  // sensor.community naming: P0 = PM1, P1 = PM10, P2 = PM2.5
+    sensorCommunityAddValue(values, "P1", String(avgPM10));
+    sensorCommunityAddValue(values, "P2", String(avgPM25));
+    sensorCommunityPost(SENSOR_COMMUNITY_PIN_PMS, doc);
+  } else {
+    Serial.println("[SC] Won't send Air Quality Sensor (PMS7003) data because it seems to be offline.");
+  }
+  if (bmeSensorOnline) {
+    DynamicJsonDocument doc(512);
+    doc["software_version"] = String("Klimerko-") + firmwareVersion;
+    JsonArray values = doc.createNestedArray("sensordatavalues");
+    sensorCommunityAddValue(values, "temperature", String(avgTemperature, 2));
+    if (bmeHasHumidity) {
+      sensorCommunityAddValue(values, "humidity", String(avgHumidity, 2));
+    }
+    sensorCommunityAddValue(values, "pressure", String(avgPressure * 100, 0)); // sensor.community expects pressure in Pa
+    sensorCommunityPost(bmeHasHumidity ? SENSOR_COMMUNITY_PIN_BME : SENSOR_COMMUNITY_PIN_BMP, doc);
+  } else {
+    Serial.println("[SC] Won't send Temperature/Humidity/Pressure Sensor (BME280) data because it seems to be offline.");
+  }
+}
+
+void openSenseMapAddValue(JsonDocument &doc, const char* sensorId, const String &value) { // Sensors without an ID in klimerko_config.h are skipped
+  if (sensorId[0] != '\0') {
+    doc[sensorId] = value;
+  }
+}
+
+void publishOpenSenseMap() {
+  char payload[512];
+  DynamicJsonDocument doc(768);
+  if (pmsSensorOnline) {
+    openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_PM1, String(avgPM1));
+    openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_PM2_5, String(avgPM25));
+    openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_PM10, String(avgPM10));
+  } else {
+    Serial.println("[OSEM] Won't send Air Quality Sensor (PMS7003) data because it seems to be offline.");
+  }
+  if (bmeSensorOnline) {
+    openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_TEMPERATURE, String(avgTemperature, 2));
+    if (bmeHasHumidity) {
+      openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_HUMIDITY, String(avgHumidity, 2));
+    }
+    openSenseMapAddValue(doc, OPENSENSEMAP_SENSOR_PRESSURE, String(avgPressure, 2));
+  } else {
+    Serial.println("[OSEM] Won't send Temperature/Humidity/Pressure Sensor (BME280) data because it seems to be offline.");
+  }
+  if (doc.size() == 0) {
+    Serial.println("[OSEM] Nothing to send to openSenseMap. Check sensors and openSenseMap sensor IDs in klimerko_config.h");
+    return;
+  }
+  size_t payloadLength = serializeJson(doc, payload);
+
+  String url = String(OPENSENSEMAP_URL) + OPENSENSEMAP_BOX_ID + "/data";
+  BearSSL::WiFiClientSecure client;
+  client.setInsecure(); // Encrypted, but the server certificate isn't verified (keeps memory usage low and avoids expiring certificates)
+  HTTPClient http;
+  http.setTimeout(httpTimeout);
+  if (!http.begin(client, url)) {
+    Serial.println("[OSEM] Failed to publish sensor data to openSenseMap. Reason: couldn't start the request");
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+  if (OPENSENSEMAP_ACCESS_TOKEN[0] != '\0') {
+    http.addHeader("Authorization", OPENSENSEMAP_ACCESS_TOKEN);
+  }
+  int code = http.POST((const uint8_t*)payload, payloadLength);
+  Serial.print("[OSEM] ");
+  Serial.println(payload);
+  httpRequestSucceeded("[OSEM]", "openSenseMap", http, code);
+  http.end();
+}
+
+void aqicnAddReading(JsonArray &readings, const char* specie, const String &value, const char* unit) {
+  JsonObject reading = readings.createNestedObject();
+  reading["specie"] = specie;
+  reading["value"] = serialized(value); // Written as a number, with exactly the decimals we chose
+  reading["unit"] = unit;
+  reading["averaging"] = dataPublishInterval * 60; // [SECONDS] Period the average is calculated over
+}
+
+String aqicnPayload(bool includeToken) { // Builds the JSON for AQICN. Token is left out when the result is only meant for Serial Monitor.
+  String payload;
+  DynamicJsonDocument doc(1536);
+  if (includeToken) {
+    doc["token"] = AQICN_TOKEN;
+  }
+  JsonObject station = doc.createNestedObject("station");
+  station["id"] = klimerkoID;
+  if (AQICN_STATION_NAME[0] != '\0') {
+    station["name"] = AQICN_STATION_NAME;
+  }
+  if (AQICN_LATITUDE != 0 || AQICN_LONGITUDE != 0) {
+    JsonObject location = station.createNestedObject("location");
+    location["latitude"] = AQICN_LATITUDE;
+    location["longitude"] = AQICN_LONGITUDE;
+  }
+  JsonArray readings = doc.createNestedArray("readings");
+  if (pmsSensorOnline) {
+    aqicnAddReading(readings, "pm1", String(avgPM1), "µg/m3");
+    aqicnAddReading(readings, "pm25", String(avgPM25), "µg/m3");
+    aqicnAddReading(readings, "pm10", String(avgPM10), "µg/m3");
+  }
+  if (bmeSensorOnline) {
+    aqicnAddReading(readings, "temp", String(avgTemperature, 2), "C");
+    if (bmeHasHumidity) {
+      aqicnAddReading(readings, "humidity", String(avgHumidity, 2), "%");
+    }
+    aqicnAddReading(readings, "pressure", String(avgPressure, 2), "hPa");
+  }
+  if (readings.size() > 0) {
+    serializeJson(doc, payload);
+  }
+  return payload; // Empty if there's nothing to send
+}
+
+void publishAqicn() {
+  if (!pmsSensorOnline) {
+    Serial.println("[AQICN] Won't send Air Quality Sensor (PMS7003) data because it seems to be offline.");
+  }
+  if (!bmeSensorOnline) {
+    Serial.println("[AQICN] Won't send Temperature/Humidity/Pressure Sensor (BME280) data because it seems to be offline.");
+  }
+  String payload = aqicnPayload(true);
+  if (payload.length() == 0) {
+    return;
+  }
+
+  BearSSL::WiFiClientSecure client;
+  client.setInsecure(); // Encrypted, but the server certificate isn't verified (keeps memory usage low and avoids expiring certificates)
+  HTTPClient http;
+  http.setTimeout(httpTimeout);
+  if (!http.begin(client, AQICN_URL)) {
+    Serial.println("[AQICN] Failed to publish sensor data to AQICN. Reason: couldn't start the request");
+    return;
+  }
+  http.addHeader("Content-Type", "application/json");
+  int code = http.POST(payload);
+  Serial.print("[AQICN] ");
+  Serial.println(aqicnPayload(false));
+  if (code >= 200 && code < 300) { // AQICN reports the real outcome in the "status" field of its response
+    String response = http.getString();
+    StaticJsonDocument<32> filter;
+    filter["status"] = true;
+    DynamicJsonDocument result(256);
+    DeserializationError error = deserializeJson(result, response, DeserializationOption::Filter(filter));
+    if (!error && strcmp(result["status"] | "", "ok") == 0) {
+      Serial.println("[AQICN] Published sensor data to AQICN");
+    } else {
+      Serial.print("[AQICN] Failed to publish sensor data to AQICN. Response: ");
+      Serial.println(response);
+    }
+  } else {
+    httpRequestSucceeded("[AQICN]", "AQICN", http, code);
+  }
+  http.end();
 }
 
 void readPMS() { // Function that reads data from the PMS7003
@@ -310,18 +599,22 @@ void readPMS() { // Function that reads data from the PMS7003
   }
 }
 
-void readBME() { // Function for reading data from the BME280 Sensor
+void readBME() { // Function for reading data from the BME280 Sensor (or BMP280, which is the same but without humidity)
   float temperatureRaw = bme.readTemperature();
   float temperature    = temperatureRaw + bmeTemperatureOffset;
-  float humidityRaw    = bme.readHumidity();
+  float humidityRaw    = bmeHasHumidity ? bme.readHumidity() : 0;
   float humidity       = humidityRaw * exp(243.12 * 17.62 * (temperatureRaw - temperature) / (243.12 + temperatureRaw) / (243.12 + temperature)); // Compensates the RH in accordance to temperature offset so the RH isn't wrong when the temp is offset
   float pressure       = bme.readPressure() / 100.0F;
+  // A reading is checked for sanity using humidity. BMP280 has no humidity, so pressure (it measures 300-1100 mbar) is used instead.
+  bool  readingValid   = temperatureRaw > -100 && temperatureRaw < 150 && (bmeHasHumidity ? (humidity >= 0 && humidity <= 100) : (pressure >= 300 && pressure <= 1100));
 
-  if (temperatureRaw > -100 && temperatureRaw < 150 && humidity >= 0 && humidity <= 100) {
+  if (readingValid) {
     avgTemperature = temp.reading(temperature*100);
     avgTemperature = avgTemperature/100;
-    avgHumidity    = hum.reading(humidity*100);
-    avgHumidity    = avgHumidity/100;
+    if (bmeHasHumidity) {
+      avgHumidity  = hum.reading(humidity*100);
+      avgHumidity  = avgHumidity/100;
+    }
     avgPressure    = pres.reading(pressure*100);
     avgPressure    = avgPressure/100;
 
@@ -334,13 +627,15 @@ void readBME() { // Function for reading data from the BME280 Sensor
     Serial.print(", Offset: ");
     Serial.print(bmeTemperatureOffset);
     Serial.println(")");
-    Serial.print("Humidity:      ");
-    Serial.print(humidity);
-    Serial.print(" % (Average: ");
-    Serial.print(avgHumidity);
-    Serial.print(", Raw: ");
-    Serial.print(humidityRaw);
-    Serial.println(")");
+    if (bmeHasHumidity) {
+      Serial.print("Humidity:      ");
+      Serial.print(humidity);
+      Serial.print(" % (Average: ");
+      Serial.print(avgHumidity);
+      Serial.print(", Raw: ");
+      Serial.print(humidityRaw);
+      Serial.println(")");
+    }
     Serial.print("Pressure:      ");
     Serial.print(pressure);
     Serial.print(" mbar (Average: ");
@@ -512,7 +807,7 @@ void saveData() { // Saves new ATT credentials in memory and connects to AllThin
   bool deviceTokenCanBeSaved = false;
   bool tempOffsetCanBeSaved = false;
 
-  if (sizeof(portalDeviceID.getValue()) >= sizeof(deviceId)) {
+  if (strlen(portalDeviceID.getValue()) >= sizeof(deviceId)) {
     Serial.print("[MEMORY] Won't save Device ID '");
     Serial.print(portalDeviceID.getValue());
     Serial.println("' because it's too long");
@@ -523,30 +818,25 @@ void saveData() { // Saves new ATT credentials in memory and connects to AllThin
     Serial.print(portalDeviceID.getValue());
     Serial.println("' because it's the same as the current one.");
   } else {
-    sprintf(deviceId, "%s", portalDeviceID.getValue());
+    snprintf(deviceId, sizeof(deviceId), "%s", portalDeviceID.getValue());
     Serial.print("[MEMORY] Saving Device ID: ");
     Serial.println(deviceId);
     deviceIdCanBeSaved = true;
   }
 
-  if (sizeof(portalDeviceToken.getValue()) >= sizeof(deviceToken)) {
-    Serial.print("[MEMORY] Won't save Device Token '");
-    Serial.print(portalDeviceToken.getValue());
-    Serial.println("' because it's too long");
+  if (strlen(portalDeviceToken.getValue()) >= sizeof(deviceToken)) {
+    Serial.println("[MEMORY] Won't save Device Token because it's too long");
   } else if (String(portalDeviceToken.getValue()) == "") {
     Serial.println("[MEMORY] Won't save Device Token because it's empty.");
   } else if (String(portalDeviceToken.getValue()) == String(deviceToken)) {
-    Serial.print("[MEMORY] Won't save Device Token '");
-    Serial.print(portalDeviceToken.getValue());
-    Serial.println("' because it's the same as the current one.");
+    Serial.println("[MEMORY] Won't save Device Token because it's the same as the current one.");
   } else {
-    sprintf(deviceToken, "%s", portalDeviceToken.getValue());
-    Serial.print("[MEMORY] Saving Device Token: ");
-    Serial.println(deviceToken);
+    snprintf(deviceToken, sizeof(deviceToken), "%s", portalDeviceToken.getValue());
+    Serial.println("[MEMORY] Saving Device Token (not shown)");
     deviceTokenCanBeSaved = true;
   }
 
-  if (sizeof(portalTemperatureOffset.getValue()) >= sizeof(bmeTemperatureOffsetChar)) {
+  if (strlen(portalTemperatureOffset.getValue()) >= sizeof(bmeTemperatureOffsetChar)) {
     Serial.print("[MEMORY] Won't save Temperature Offset '");
     Serial.print(portalTemperatureOffset.getValue());
     Serial.println("' because it's too long.");
@@ -569,7 +859,7 @@ void saveData() { // Saves new ATT credentials in memory and connects to AllThin
   } else if (String(portalTemperatureOffset.getValue()) == "") {
     Serial.println("[MEMORY] Won't save Temperature Offset because it's empty.");
   } else {
-    sprintf(bmeTemperatureOffsetChar, "%s", portalTemperatureOffset.getValue()); // Convert const char* to char array for saving in memory
+    snprintf(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar), "%s", portalTemperatureOffset.getValue()); // Convert const char* to char array for saving in memory
     portalTemperatureOffset.setValue(bmeTemperatureOffsetChar, sizeof(bmeTemperatureOffsetChar)); // Set WiFi Configuration Portal to show the real value of offset
     bmeTemperatureOffset = atof(bmeTemperatureOffsetChar); // Convert the entered value to double (even though the variable is a float - I know, I know...)
     Serial.print("[MEMORY] Saving Temperature Offset: ");
@@ -737,7 +1027,7 @@ void ledLoop() { // Handles status LED
   if (wm.getConfigPortalActive()) {
     ledState = true;
   } else {
-    if (wifiConnectionLost || mqttConnectionLost) {
+    if (wifiConnectionLost || (attConfigured() && mqttConnectionLost)) {
       if (millis() - ledLastUpdate >= ledBlinkInterval) {
         ledState = !ledState;
         ledLastUpdate = millis();
@@ -766,11 +1056,7 @@ void mqttCallback(char* p_topic, byte* p_payload, unsigned int p_length) {
   
   // Deserialize JSON
   DynamicJsonDocument doc(256);
-  char json[256];
-  for (int i = 0; i < p_length; i++) {
-      json[i] = (char)p_payload[i];
-  }
-  auto error = deserializeJson(doc, json);
+  auto error = deserializeJson(doc, (const char*)p_payload, p_length); // Reads exactly p_length bytes, so oversized messages can't overflow anything
   if (error) {
       Serial.print("[MQTT] Parsing JSON failed. Code: ");
       Serial.println(error.c_str());
@@ -814,14 +1100,49 @@ void initPMS() {
   pmsPower(true);
 }
 
-void initBME() {
-  bme.begin(0x76);
+void initBME() { // Works with both BME280 and BMP280 (many modules sold as BME280 are actually BMP280)
+  if (bme.begin(0x76)) {
+    bmeHasHumidity = bme.chipID() != 0x58; // 0x58 = BMP280, 0x60 = BME280
+    if (!bmeHasHumidity) {
+      Serial.println("[BME] The connected sensor is a BMP280, not a BME280. Temperature and pressure will be measured, but not humidity.");
+    }
+  }
 }
 
 void generateID() {
   snprintf(klimerkoID, sizeof(klimerkoID), "%s%i", "KLIMERKO-", ESP.getChipId());
   Serial.print("[ID] Unique Klimerko ID: ");
   Serial.println(klimerkoID);
+  if (SENSOR_COMMUNITY_SENSOR_UID[0] != '\0') {
+    snprintf(sensorCommunityID, sizeof(sensorCommunityID), "%s", SENSOR_COMMUNITY_SENSOR_UID);
+  } else {
+    snprintf(sensorCommunityID, sizeof(sensorCommunityID), "%s%u", "esp8266-", ESP.getChipId());
+  }
+}
+
+void printServicesInfo() { // Shows which of the optional services from klimerko_config.h are in use
+  Serial.print("[SC] sensor.community: ");
+  if (SENSOR_COMMUNITY_ENABLED) {
+    Serial.print("Enabled. sensor.community Sensor ID: ");
+    Serial.print(sensorCommunityID);
+    Serial.println(" (must match the one registered at https://devices.sensor.community)");
+  } else {
+    Serial.println("Disabled");
+  }
+  Serial.print("[OSEM] openSenseMap: ");
+  if (openSenseMapEnabled()) {
+    Serial.print("Enabled. senseBox ID: ");
+    Serial.println(OPENSENSEMAP_BOX_ID);
+  } else {
+    Serial.println("Disabled");
+  }
+  Serial.print("[AQICN] AQICN: ");
+  if (aqicnEnabled()) {
+    Serial.print("Enabled. Station ID: ");
+    Serial.println(klimerkoID);
+  } else {
+    Serial.println("Disabled");
+  }
 }
 
 void mqttSubscribeTopics() {
@@ -831,7 +1152,7 @@ void mqttSubscribeTopics() {
 }
 
 bool connectMQTT() {
-  if (!wifiConnectionLost) {
+  if (!wifiConnectionLost && attConfigured()) {
     Serial.print("[MQTT] Connecting to AllThingsTalk... ");
     if (mqtt.connect(klimerkoID, deviceToken, MQTT_PASSWORD)) {
       Serial.println("Connected!");
@@ -881,7 +1202,24 @@ bool initMQTT() {
   mqtt.setServer(MQTT_SERVER, MQTT_PORT);
   mqtt.setKeepAlive(30);
   mqtt.setCallback(mqttCallback);
+  if (!attConfigured()) {
+    Serial.println("[MQTT] AllThingsTalk credentials aren't set, so AllThingsTalk won't be used until they are.");
+  }
   return connectMQTT();
+}
+
+void applyManualWiFi() { // Stores WiFi credentials from klimerko_config.h (if filled in) so they're used instead of the ones from WiFi Configuration Portal
+  if (WIFI_SSID[0] == '\0') {
+    return;
+  }
+  if (WiFi.SSID() == WIFI_SSID && WiFi.psk() == WIFI_PASSWORD) {
+    return; // Already stored
+  }
+  Serial.print("[WiFi] Storing WiFi credentials from klimerko_config.h for network: ");
+  Serial.println(WIFI_SSID);
+  WiFi.persistent(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  WiFi.persistent(false);
 }
 
 bool connectWiFi() {
@@ -947,6 +1285,7 @@ void initWiFi() {
   wm.setBreakAfterConfig(true);
   wm.setWiFiAutoReconnect(true);
   WiFi.mode(WIFI_STA);
+  applyManualWiFi();
   Serial.print("[MEMORY] WiFi SSID: ");
   if (wm.getWiFiIsSaved()) {
     Serial.println((String)wm.getWiFiSSID());
@@ -993,6 +1332,7 @@ void setup() {
   initBME();
   generateID();
   restoreData();
+  printServicesInfo();
   initWiFi();
   initMQTT();
   Serial.println("");

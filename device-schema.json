@@ -1,0 +1,57 @@
+{
+	"schemaType": "opensensemap.deviceSchema",
+	"schemaVersion": "1.0.0",
+	"id": "klimerko-v2",
+	"name": "Klimerko v2",
+	"version": "1.0.0",
+	"description": "Klimerko v2 - a DIY citizen air quality monitoring station (https://github.com/npanajotov/Klimerko-v2). NodeMCU (ESP8266) with a Plantower PMS7003 particulate matter sensor and a Bosch BME280 temperature, humidity and pressure sensor. Values are averages of 10 readings taken over each reporting interval (15 minutes by default).",
+	"tags": ["klimerko", "v2", "air-quality", "temperature", "pm1", "pm25", "pm10", "relative humidity", "barometric pressure"],
+	"sensors": [
+		{
+			"id": "pm1",
+			"title": "PM1",
+			"unit": "µg/m³",
+			"sensorType": "PMS7003"
+		},
+		{
+			"id": "pm25",
+			"title": "PM2.5",
+			"unit": "µg/m³",
+			"sensorType": "PMS7003",
+			"sensorWikiPhenomenon": "pm25",
+			"sensorWikiUnit": "ug/m3"
+		},
+		{
+			"id": "pm10",
+			"title": "PM10",
+			"unit": "µg/m³",
+			"sensorType": "PMS7003",
+			"sensorWikiPhenomenon": "pm10",
+			"sensorWikiUnit": "ug/m3"
+		},
+		{
+			"id": "temperature",
+			"title": "Temperature",
+			"unit": "°C",
+			"sensorType": "BME280",
+			"sensorWikiPhenomenon": "temperature",
+			"sensorWikiUnit": "Cel"
+		},
+		{
+			"id": "relative-humidity",
+			"title": "Relative humidity",
+			"unit": "%",
+			"sensorType": "BME280",
+			"sensorWikiPhenomenon": "relative_humidity",
+			"sensorWikiUnit": "%"
+		},
+		{
+			"id": "barometric-pressure",
+			"title": "Barometric pressure",
+			"unit": "hPa",
+			"sensorType": "BME280",
+			"sensorWikiPhenomenon": "barometric_pressure",
+			"sensorWikiUnit": "hPa"
+		}
+	]
+}
